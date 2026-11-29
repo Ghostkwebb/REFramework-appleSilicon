@@ -1,3 +1,4 @@
+#include <array>
 #include <unordered_map>
 #include <cwchar>
 #include <algorithm>
@@ -1576,15 +1577,25 @@ static void log_submit_descriptor_once(int64_t descriptor, uintptr_t first_entry
     }
 }
 
-static std::unordered_map<int64_t, uintptr_t>& get_submit_descriptor_original_func_ptrs() {
-    static std::unordered_map<int64_t, uintptr_t> original_func_ptrs{};
-    return original_func_ptrs;
+namespace {
+constexpr size_t kJobFuncCacheShards = 64;
+constexpr size_t kJobFuncCacheMaxPerShard = 4096;
+
+struct JobFuncCacheShard {
+    std::shared_mutex mutex{};
+    std::unordered_map<int64_t, uintptr_t> map{};
+};
+
+std::array<JobFuncCacheShard, kJobFuncCacheShards>& get_job_func_cache_shards() {
+    static std::array<JobFuncCacheShard, kJobFuncCacheShards> shards{};
+    return shards;
 }
 
-static std::shared_mutex& get_submit_descriptor_original_func_ptrs_mutex() {
-    static std::shared_mutex original_func_ptrs_mutex{};
-    return original_func_ptrs_mutex;
+JobFuncCacheShard& get_job_func_shard(int64_t descriptor) {
+    const auto idx = (static_cast<uint64_t>(descriptor) >> 4) & (kJobFuncCacheShards - 1);
+    return get_job_func_cache_shards()[idx];
 }
+} // namespace
 
 static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
     if (descriptor == 0) {
@@ -1592,10 +1603,10 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
     }
 
     try {
-        std::shared_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        auto& original_func_ptrs = get_submit_descriptor_original_func_ptrs();
-        auto it = original_func_ptrs.find(descriptor);
-        if (it != original_func_ptrs.end()) {
+        auto& shard = get_job_func_shard(descriptor);
+        std::shared_lock lock{shard.mutex};
+        const auto it = shard.map.find(descriptor);
+        if (it != shard.map.end()) {
             return it->second;
         }
     } catch (...) {
@@ -1610,12 +1621,20 @@ static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uin
     }
 
     try {
-        if (get_submit_descriptor_original_func_ptr(descriptor) == func_ptr) {
-            return; // Only incur cost of a shared mutex.
+        auto& shard = get_job_func_shard(descriptor);
+        {
+            std::shared_lock lock{shard.mutex};
+            const auto it = shard.map.find(descriptor);
+            if (it != shard.map.end() && it->second == func_ptr) {
+                return;
+            }
         }
 
-        std::unique_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        get_submit_descriptor_original_func_ptrs()[descriptor] = func_ptr;
+        std::unique_lock lock{shard.mutex};
+        if (shard.map.size() >= kJobFuncCacheMaxPerShard) {
+            shard.map.clear();
+        }
+        shard.map[descriptor] = func_ptr;
     } catch (...) {
     }
 }
@@ -1674,29 +1693,20 @@ void validate_job_func(SafetyHookContext& ctx) {
         return;
     }
 
-    // inline isbadreadptr recreation so we don't call out into kernel32
     __try {
-        volatile uint64_t dummy = *(volatile uint64_t*)func_ptr;
-        (void)dummy;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
-    }
-
-    __try {
-        // UD2
-        if (*reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-            // if we already have a cached original, restore it to prevent crashes.
-            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg));
+        // UD2 (reads first 2 bytes safely inside a single SEH frame)
+        if (*reinterpret_cast<const uint16_t*>(func_ptr) == 0x0B0F) {
+            const auto descriptor = disasm_utils::get_register_value(ctx, reg);
+            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(descriptor);
             if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                 ctx.rax = original_func_ptr;
-                *(uintptr_t*)(disasm_utils::get_register_value(ctx, reg) + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
-                SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", disasm_utils::get_register_value(ctx, reg), original_func_ptr, func_ptr);
+                *(uintptr_t*)(descriptor + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
+                SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", descriptor, original_func_ptr, func_ptr);
             } else {
                 ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
-                //SPDLOG_INFO("[IntegrityCheckBypass]: Caught integrity check job submission at call site, skipping! FuncPtr: 0x{:X}", func_ptr);
             }
         } else {
-            // also cache the original here for later.
+            // Cache the original descriptor function pointer for later restoration if overwritten.
             remember_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg), func_ptr);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {

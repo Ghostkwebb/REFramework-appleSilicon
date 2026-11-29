@@ -504,6 +504,9 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
             std::scoped_lock lock{ s_capture_mutex };
             s_captured_command_queue = queue;
             s_captured_command_queue_raw.store(queue.Get(), std::memory_order_release);
+            if (utility::DarwinHost::is_darwin() && s_original_execute_command_lists != nullptr) {
+                s_execute_command_lists_hook.reset();
+            }
             spdlog::info("D3D12Hook: Captured real game command queue from create_swapchain: {:x}", (uintptr_t)queue.Get());
         }
     }
@@ -551,6 +554,8 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
 }
 
 void WINAPI D3D12Hook::execute_command_lists(ID3D12CommandQueue* queue, UINT num_command_lists, ID3D12CommandList* const* command_lists) {
+    auto orig_exec = s_original_execute_command_lists;
+
     if (s_captured_command_queue_raw.load(std::memory_order_acquire) == nullptr && is_direct_command_queue_seh(queue)) {
         std::scoped_lock lock{ s_capture_mutex };
         if (s_captured_command_queue == nullptr) {
@@ -558,10 +563,13 @@ void WINAPI D3D12Hook::execute_command_lists(ID3D12CommandQueue* queue, UINT num
             s_captured_command_queue_raw.store(queue, std::memory_order_release);
             spdlog::info("D3D12Hook: Captured direct game command queue via ExecuteCommandLists: {:x}", (uintptr_t)queue);
         }
+        if (utility::DarwinHost::is_darwin() && orig_exec != nullptr) {
+            s_execute_command_lists_hook.reset();
+        }
     }
 
-    if (s_original_execute_command_lists != nullptr) {
-        s_original_execute_command_lists(queue, num_command_lists, command_lists);
+    if (orig_exec != nullptr) {
+        orig_exec(queue, num_command_lists, command_lists);
         return;
     }
 
@@ -1244,7 +1252,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         return S_OK;
     }
 
-    std::unique_lock<std::recursive_mutex> monitor_lock{g_framework->get_hook_monitor_mutex()};
+    std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     auto d3d12 = g_d3d12_hook;
 
@@ -1463,7 +1471,6 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     }
 
     d3d12->m_inside_present = false;
-    monitor_lock.unlock();
 
     if (utility::DarwinHost::is_darwin() && !is_test && SUCCEEDED(result) && g_framework != nullptr && !g_framework->is_app_active()) {
         d3d12->pace_command_queue(1);
@@ -1491,7 +1498,7 @@ HRESULT WINAPI D3D12Hook::resize_buffers(IDXGISwapChain3* swap_chain, UINT buffe
         return S_OK;
     }
 
-    std::unique_lock<std::recursive_mutex> monitor_lock{g_framework->get_hook_monitor_mutex()};
+    std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     spdlog::info("D3D12 resize buffers called");
     spdlog::info(" Parameters: buffer_count {} width {} height {} new_format {} swap_chain_flags {}", buffer_count, width, height, new_format, swap_chain_flags);
@@ -1566,9 +1573,7 @@ HRESULT WINAPI D3D12Hook::resize_buffers(IDXGISwapChain3* swap_chain, UINT buffe
     }
 
     if (utility::DarwinHost::is_darwin()) {
-        monitor_lock.unlock();
         d3d12->flush_command_queue(2000);
-        monitor_lock.lock();
     }
 
     if (d3d12->m_on_resize_buffers) {

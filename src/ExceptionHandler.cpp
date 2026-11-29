@@ -44,11 +44,7 @@ static uintptr_t __declspec(noinline) read_stack_pointer(uintptr_t rsp) {
     return 0;
 }
 
-static bool __declspec(noinline) is_valid_call_return_site(uintptr_t retaddr, uintptr_t game_base, uintptr_t game_end) {
-    if (game_base == 0 || retaddr < game_base + 7 || retaddr >= game_end) {
-        return false;
-    }
-
+static bool __declspec(noinline) is_call_instruction_before(uintptr_t retaddr) {
     __try {
         const auto* p = reinterpret_cast<const uint8_t*>(retaddr);
         // Relative CALL rel32
@@ -83,11 +79,44 @@ static bool __declspec(noinline) is_valid_call_return_site(uintptr_t retaddr, ui
     return false;
 }
 
+static bool __declspec(noinline) is_valid_call_return_site(uintptr_t retaddr, uintptr_t game_base, uintptr_t game_end) {
+    if (game_base == 0 || retaddr < game_base + 7 || retaddr >= game_end) {
+        return false;
+    }
+
+    return is_call_instruction_before(retaddr);
+}
+
+static bool __declspec(noinline) is_executable_call_return_site(uintptr_t retaddr) {
+    if (retaddr < 0x10007) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(retaddr - 7), &mbi, sizeof(mbi)) == 0 ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & PAGE_GUARD) != 0)
+    {
+        return false;
+    }
+
+    constexpr DWORD kExecMask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kExecMask) == 0) {
+        return false;
+    }
+
+    const auto region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (retaddr - 7 < region_start) {
+        return false;
+    }
+
+    return is_call_instruction_before(retaddr);
+}
+
 // First-priority Vectored Exception Handler (VEH):
 // Runs at Step 1 before Wine ever attempts SEH stack unwinding (RtlVirtualUnwind2).
-// Scoped strictly to uncompiled IL2CPP / stripped AOT stub calls inside the game executable
-// that push a valid CALL return address and immediately execute UD2.
-// Must remain lock-free (no spdlog/allocations inside VEH).
+// Scoped to uncompiled IL2CPP / stripped AOT UD2 stubs and inline UD2 traps inside
+// the game executable. Must remain lock-free (no spdlog/allocations inside VEH).
 LONG WINAPI reframework::vectored_exception_handler(struct _EXCEPTION_POINTERS* ei) {
     if (ei == nullptr || ei->ExceptionRecord == nullptr || ei->ContextRecord == nullptr) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -100,12 +129,15 @@ LONG WINAPI reframework::vectored_exception_handler(struct _EXCEPTION_POINTERS* 
 
         if (s_game_base != 0 && rip >= s_game_base && rip < s_game_end && is_ud2_instruction(rip)) {
             const auto retaddr = read_stack_pointer(rsp);
-            if (is_valid_call_return_site(retaddr, s_game_base, s_game_end)) {
+            if (is_valid_call_return_site(retaddr, s_game_base, s_game_end) || is_executable_call_return_site(retaddr)) {
                 ei->ContextRecord->Rip = retaddr;
                 ei->ContextRecord->Rsp = rsp + sizeof(void*);
-                s_ud2_recovered_count.fetch_add(1, std::memory_order_relaxed);
-                return EXCEPTION_CONTINUE_EXECUTION;
+            } else {
+                // Inline UD2 trap: advance past the 2-byte UD2 opcode.
+                ei->ContextRecord->Rip = rip + 2;
             }
+            s_ud2_recovered_count.fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
 
