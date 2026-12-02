@@ -4,6 +4,11 @@ A mod framework, scripting platform, and modding tool for RE Engine games runnin
 
 Based on and upstream-compatible with [praydog's REFramework](https://github.com/praydog/REFramework).
 
+> **Apple Silicon Macs (Metal 4 / D3DMetal):** If you hit long-session freezes from unified-memory pressure, set `REFRAMEWORK_VRAM_BUDGET_MB` to ~50% of your Mac's unified RAM (`4096` for 8 GB, `8192` for 16 GB, `12288` for 24 GB, `16384` for 32 GB) to cap the DXGI-reported VRAM budget:
+> ```sh
+> REFRAMEWORK_VRAM_BUDGET_MB=8192 WINEDLLOVERRIDES="dinput8=n,b" %command%
+> ```
+
 ---
 
 ## Installation & Setup
